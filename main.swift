@@ -61,7 +61,7 @@ func node(_ e: AXUIElement) -> Node {
 
 // MARK: - 카카오톡 연결
 
-let version = "1.4.0"
+let version = "1.5.0"
 if CommandLine.arguments.contains("--version") { print("nunchi \(version)"); exit(0) }
 
 // MARK: - 업데이트
@@ -137,7 +137,8 @@ let env = ProcessInfo.processInfo.environment
 let failedMark = configDir.appendingPathComponent("auto-update-failed")
 let failedRecently = ((try? FileManager.default.attributesOfItem(atPath: failedMark.path))?[.modificationDate] as? Date)
   .map { Date().timeIntervalSince($0) < 86400 } ?? false   // 실패하면 하루 동안은 다시 시도하지 않는다
-if !CommandLine.arguments.contains("--demo"), env["NUNCHI_NO_AUTO_UPDATE"] == nil, env["NUNCHI_SKIP_AUTO_UPDATE"] == nil, !failedRecently,
+let doctor = CommandLine.arguments.contains("--doctor")
+if !CommandLine.arguments.contains("--demo"), !doctor, env["NUNCHI_NO_AUTO_UPDATE"] == nil, env["NUNCHI_SKIP_AUTO_UPDATE"] == nil, !failedRecently,
    let latest = latestVersion(cachedOnly: true), isNewer(latest, than: version), let src = sourceDir() {
   print("nunchi v\(latest)이 나와서 자동으로 업데이트합니다. (끄려면 NUNCHI_NO_AUTO_UPDATE=1)")
   fflush(stdout)
@@ -156,6 +157,32 @@ if !CommandLine.arguments.contains("--demo"), env["NUNCHI_NO_AUTO_UPDATE"] == ni
 
 // --demo: 카톡에 연결하지 않고 가짜 데이터로 화면을 한 번 그린다 (README 스크린샷용)
 let demo = CommandLine.arguments.contains("--demo")
+
+// --doctor: 읽기만 하며 어디까지 되는지 한 줄씩 보여 준다. 그대로 제보에 붙일 수 있게 이름·내용은 찍지 않는다.
+// 카톡에 연결하기 전 항목은 여기서, 화면 구조는 runDoctor()에서 확인한다.
+enum Check: String { case ok = "[정상]  ", warn = "[주의]  ", fail = "[실패]  ", skip = "[건너뜀]" }
+var doctorFailed = false
+func report(_ c: Check, _ item: String, _ detail: String) {
+  if c == .fail { doctorFailed = true }
+  print("\(c.rawValue) \(item): \(detail)")
+}
+func finishDoctor() -> Never {
+  print(doctorFailed
+    ? "\n실패한 항목이 있습니다. 안내대로 해도 그대로면 이 출력을 붙여 제보해 주세요: github.com/seo-minki/nunchi/issues"
+    : "\n실패한 항목이 없습니다.")
+  exit(doctorFailed ? 1 : 0)
+}
+if doctor {
+  let os = ProcessInfo.processInfo.operatingSystemVersion
+  print("nunchi v\(version) · macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)\n")
+  if AXIsProcessTrusted() { report(.ok, "손쉬운 사용 권한", "켜져 있음") }
+  else { report(.fail, "손쉬운 사용 권한", "시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 터미널 앱을 켜 주세요.") }
+  if let k = NSRunningApplication.runningApplications(withBundleIdentifier: "com.kakao.KakaoTalkMac").first {
+    let v = k.bundleURL.flatMap { Bundle(url: $0)?.infoDictionary?["CFBundleShortVersionString"] as? String }
+    report(.ok, "카카오톡 실행", "버전 \(v ?? "알 수 없음") (nunchi를 확인한 버전: 26.8.0)")
+  } else { report(.fail, "카카오톡 실행", "카카오톡을 켜고 로그인해 주세요.") }
+  if doctorFailed { finishDoctor() }
+}
 guard demo || AXIsProcessTrusted() else {
   die("손쉬운 사용 권한이 필요합니다: 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 터미널 앱을 켜 주세요.")
 }
@@ -513,7 +540,33 @@ func type(_ text: String) {
   }
 }
 
-enum SendError: Error { case noInput, noFocus, notTyped, notSent }
+/// notSent: 글이 입력창에 그대로 남아 있다 / unknown: 보내졌는지 알 수 없다 (다시 보내면 두 번 갈 수 있다)
+enum SendError: Error { case noInput, noFocus, notTyped, notSent, unknown }
+
+/// 대화에 보이는 내 메시지가 방금 보낸 글인지. 링크 미리보기처럼 앞뒤에 다른 줄이 붙을 수 있다.
+func isSentBody(_ body: String, _ text: String) -> Bool {
+  let parts = pieces(text)
+  guard parts.contains(where: { if case .mention = $0 { true } else { false } }) else {
+    return body == text || body.hasPrefix(text + "\n") || body.hasSuffix("\n" + text)
+  }
+  // 언급은 카톡이 전체 이름으로 바꾸므로, 이름을 뺀 나머지 글이 순서대로 있는지 본다
+  var rest = body[...]
+  for part in parts {
+    var piece = "@"
+    if case .text(let t) = part { piece = t.trimmingCharacters(in: .whitespaces) }
+    if piece.isEmpty { continue }
+    guard let found = rest.range(of: piece) else { return false }
+    rest = rest[found.upperBound...]
+  }
+  return true
+}
+
+/// 대화 끝부분에서 이 글과 같은 내 메시지 개수. 보내기 전보다 늘었으면 보내진 것이다.
+/// 보는 범위가 좁아 놓칠 수는 있어도(→ "확인 필요"), 안 보낸 글을 보냈다고 하지 않도록 적게 세는 쪽을 택했다.
+let sentCheckRows = 8
+func countMine(_ msgs: [Message], _ text: String) -> Int {
+  msgs.suffix(sentCheckRows).filter { $0.mine && isSentBody($0.body, text) }.count
+}
 
 
 /// 입력창은 창 바로 아래 스크롤 영역 안에 있다. 창 전체를 훑으면 대화 행을 전부 지나가서 느리다.
@@ -607,7 +660,8 @@ func chips(_ win: AXUIElement) -> Int {
   (inputField(win).flatMap { str($0, "AXValue") } ?? "").unicodeScalars.filter { $0.value == 0xFFFC }.count
 }
 
-func send(_ win: AXUIElement, _ text: String) throws {
+/// before: 보내기 전 대화 끝부분에 있던 같은 글의 개수 (countMine)
+func send(_ win: AXUIElement, _ text: String, before: Int) throws {
   guard let input = inputField(win) else { throw SendError.noInput }
   guard focus(win) else { throw SendError.noFocus }
   AXUIElementSetAttributeValue(input, "AXFocused" as CFString, kCFBooleanTrue)
@@ -637,11 +691,17 @@ func send(_ win: AXUIElement, _ text: String) throws {
   guard mentionPopup(win) == nil else { throw SendError.notTyped }
   if ProcessInfo.processInfo.environment["KT_NO_ENTER"] != nil { return }
   pressEnter()
-  for _ in 0..<20 {
+  // 보내지면 카톡이 입력창을 비운다
+  let deadline = Date().addingTimeInterval(3)
+  repeat {
     usleep(50_000)
     if str(input, "AXValue")?.isEmpty == true { return }
-  }
-  throw SendError.notSent
+  } while Date() < deadline
+  // 카톡이 느리거나 창이 닫혀 입력창으로 알 수 없으면, 대화에 방금 보낸 글이 생겼는지 본다
+  if countMine(recentMessages(rows: chatRows(win), limit: sentCheckRows, budget: 1.5).msgs, text) > before { return }
+  let left = str(input, "AXValue")
+  if left?.isEmpty == true { return }
+  throw left == typed ? SendError.notSent : SendError.unknown
 }
 
 // MARK: - 문자 폭 (한글·이모지는 터미널에서 2칸)
@@ -767,6 +827,7 @@ var openedByUs = false               // 사용자가 직접 열어 둔 창은 �
 var chat: [Message] = []
 var inputBuf: [Character] = []
 var status = ""
+let startedAt = Date()
 var busy = false                     // 방 열기·전송 중
 var dirty = true                     // 다시 그려야 함
 var totalUnread = ""                 // 카톡 메인 창의 안 읽은 메시지 총합 ("55", "999+" 등)
@@ -789,7 +850,20 @@ let initialRows = 40
 let adRoomsFile = configDir.appendingPathComponent("ad-rooms")
 var adRooms = Set(((try? String(contentsOf: adRoomsFile, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init))
 
+/// 전송을 확인하지 못한 글. 뒤늦게 대화에 나타나면 settleUnconfirmed()가 정리한다.
+/// askAgain: 보내졌을 수도 있어서, 같은 글을 다시 보내기 전에 한 번 더 묻는다
+var unconfirmed: (room: String, text: String, before: Int, askAgain: Bool)?
+var sentSinceRead: [String] = []     // 대화를 마지막으로 읽은 뒤 보낸 글 (chat에 아직 없다. ax 큐에서만 쓴다)
+
 func setStatus(_ s: String) { locked { status = s; dirty = true } }
+
+/// 확인하지 못한 글이 대화에 나타났으면 입력줄에서 지운다. 그대로 두면 다시 보내기 쉽다. (lock 안에서 호출)
+func settleUnconfirmed() {
+  guard let u = unconfirmed, u.room == currentName, countMine(chat, u.text) > u.before else { return }
+  unconfirmed = nil
+  if String(inputBuf).trimmingCharacters(in: .whitespaces) == u.text { inputBuf = [] }
+  status = "전송을 확인했습니다. (늦게 보내졌습니다)"; dirty = true
+}
 
 // MARK: - 백그라운드 새로고침 (ax 큐)
 
@@ -809,7 +883,8 @@ func refreshOnce() {
         // 예전 메시지를 불러와 행이 많아도, 새로고침은 마지막 30행만 읽고 이어 붙인다 (전체를 읽으면 몇 초씩 걸린다)
         let msgs = recentMessages(rows: rows, limit: 30, budget: 1.5).msgs
         chatSig = sig
-        locked { if let cw = currentWin, CFEqual(cw, win) { chat = merge(chat, msgs); dirty = true } }
+        locked { if let cw = currentWin, CFEqual(cw, win) { chat = merge(chat, msgs); settleUnconfirmed(); dirty = true } }
+        sentSinceRead = []
       }
     } else {
       locked {
@@ -998,8 +1073,10 @@ func openRoom(_ name: String) {
     skippedRows = rows.count - read
     scrollBack = 0; lastChatLines = 0; newBelow = false
     chat = msgs; busy = false; status = ""; dirty = true
+    settleUnconfirmed()
     if let i = roomList.firstIndex(where: { $0.name == name }) { cursor = i }
   }
+  sentSinceRead = []
   trace("메시지 읽기 끝 (\(msgs.count)개)")
   chatSig = ""; listSig = ""
 }
@@ -1031,25 +1108,31 @@ func search(_ query: String) {
 }
 
 func submit(_ text: String) {
-  guard let win = locked({ currentWin }) else {
+  let (target, room, seen) = locked { (currentWin, currentName ?? "", countMine(chat, text)) }
+  guard let win = target else {
     locked { status = "열린 방이 없어 보내지 못했습니다."; if inputBuf.isEmpty { inputBuf = Array(text) }; dirty = true }
     return
   }
-  setStatus("전송 중…")
+  let before = seen + sentSinceRead.filter { $0 == text }.count
+  locked { unconfirmed = nil; status = "전송 중…"; dirty = true }
   do {
-    try send(win, text)
+    try send(win, text, before: before)
+    sentSinceRead.append(text)
     setStatus("")
     chatSig = ""; listSig = ""
     poke()
   } catch {
-    let reason = switch error as? SendError {
-      case .noInput: "입력창을 찾지 못했습니다."
-      case .noFocus: "채팅방 창에 포커스를 줄 수 없습니다."
-      case .notTyped: "입력창에 글자가 제대로 들어가지 않았습니다."
-      default: "Enter를 눌렀지만 전송되지 않았습니다. 카톡 창을 한 번 클릭하고 돌아와서 다시 시도해 주세요."
+    let e = error as? SendError
+    let message = switch e {
+      case .noInput: "전송 실패: 입력창을 찾지 못했습니다."
+      case .noFocus: "전송 실패: 채팅방 창에 포커스를 줄 수 없습니다."
+      case .notTyped: "전송 실패: 입력창에 글자가 제대로 들어가지 않았습니다."
+      case .notSent: "전송 실패: 글이 입력창에 남아 있습니다. 카톡 창을 한 번 클릭하고 돌아와서 다시 시도해 주세요."
+      default: "확인 필요: 보내졌을 수 있습니다. 대화를 확인하세요"
     }
     locked {
-      status = "전송 실패: " + reason; dirty = true
+      status = message; dirty = true
+      if e == .notSent || e == .unknown { unconfirmed = (room, text, before, e == .unknown) }
       if inputBuf.isEmpty { inputBuf = Array(text) }   // 보내려던 글을 되돌려 놓는다
     }
   }
@@ -1244,7 +1327,11 @@ func draw() {
     let nameStyle = isAd ? dim : isOpen || r.unread > 0 ? bold : ""
     left.append("\(marker)\(bg) \(nameStyle)\(name)\(reset)\(bg)\(isAd ? dim : orange)\(badge)\(reset)")
   }
-  if roomList.isEmpty { left = [" \(dim)\(fit("목록 읽는 중…", leftW - 1))\(reset)"] }
+  if roomList.isEmpty {
+    // 카톡 화면 구조가 바뀌면 목록이 계속 비어 있다. 기다리게만 두지 않고 진단 방법을 알려 준다
+    let stuck = Date().timeIntervalSince(startedAt) > 10
+    left = (stuck ? ["목록을 읽지 못했습니다", "진단: nunchi --doctor"] : ["목록 읽는 중…"]).map { " \(dim)\(fit($0, leftW - 1))\(reset)" }
+  }
 
   // 오른쪽: 대화 (아래쪽 정렬)
   // 같은 사람이 이어서 보낸 메시지는 이름 줄을 한 번만 쓰고, 시간·안 읽은 수는 오른쪽 칸에 둔다.
@@ -1474,6 +1561,14 @@ func enter() {
     ax.async { search(String(text.dropFirst())) }
   } else if !text.isEmpty {
     guard current != nil else { setStatus("먼저 방을 열어 주세요. (입력창을 비우고 Enter)"); return }
+    // 보내졌을 수도 있는 글이면 바로 다시 보내지 않고 한 번 더 묻는다
+    let ask = locked { () -> Bool in
+      guard let u = unconfirmed, u.askAgain, u.room == current, u.text == text else { return false }
+      unconfirmed?.askAgain = false
+      status = "대화에 없으면 Enter를 한 번 더 눌러 다시 보내세요"; dirty = true
+      return true
+    }
+    if ask { return }
     locked { inputBuf = [] }
     ax.async { submit(text) }
   } else if let selected, selected != current {
@@ -1512,9 +1607,75 @@ func runDemo() -> Never {
   exit(0)
 }
 
+// MARK: - 진단
+
+/// 카톡 화면 구조를 nunchi가 쓰는 순서대로 확인한다. 탭을 누르거나 방을 열지 않는다 (방을 열면 읽음 처리된다).
+func runDoctor() -> Never {
+  let changed = "카카오톡 업데이트로 화면 구조가 바뀐 것일 수 있습니다."
+  let start = Date()
+  var raw: AnyObject?
+  let err = AXUIElementCopyAttributeValue(app, "AXWindows" as CFString, &raw)
+  guard err == .success else {
+    report(.fail, "카카오톡 응답", "창 목록을 읽지 못했습니다 (오류 \(err.rawValue)). 카카오톡을 다시 실행해 주세요.")
+    finishDoctor()
+  }
+  report(.ok, "카카오톡 응답", "\(Int(Date().timeIntervalSince(start) * 1000))ms")
+
+  let wins = windows()
+  if let main = wins.first(where: { $0.id == "Main Window" })?.el {
+    report(.ok, "메인 창", "찾음")
+    doctorList(kids(main).map(node), changed)
+  } else {
+    report(.fail, "메인 창", "열린 창 \(wins.count)개 중에 없습니다. 카카오톡 메인 창을 열어 주세요. 열려 있다면 \(changed)")
+  }
+
+  guard let win = wins.first(where: { $0.id == "_NS:443" })?.el else {
+    let others = wins.filter { $0.id != "Main Window" }.count
+    if others > 0 { report(.warn, "채팅방 창", "다른 창 \(others)개가 있지만 채팅방으로 알아보지 못했습니다. 방을 열어 둔 상태라면 \(changed)") }
+    else { report(.skip, "채팅방 창", "열린 방이 없습니다. 방을 열면 읽음 처리되므로 대신 열지 않습니다. 확인하려면 방을 연 채로 다시 실행하세요.") }
+    finishDoctor()
+  }
+  if inputField(win) != nil { report(.ok, "채팅방 입력창", "찾음") }
+  else { report(.fail, "채팅방 입력창", "찾지 못해 메시지를 보낼 수 없습니다. \(changed)") }
+  let rows = chatRows(win)
+  let (msgs, read) = recentMessages(rows: rows, limit: 10, budget: 1.5)
+  if rows.isEmpty { report(.warn, "채팅방 대화", "대화 행이 없습니다. 메시지가 있는 방이라면 \(changed)") }
+  else if msgs.isEmpty { report(.fail, "채팅방 대화", "최근 \(read)행에서 메시지를 읽지 못했습니다. \(changed)") }
+  else { report(.ok, "채팅방 대화", "최근 \(read)행에서 메시지 \(msgs.count)개 읽음") }
+  finishDoctor()
+}
+
+/// 메인 창의 채팅 목록 확인. children: 메인 창 바로 아래 요소
+func doctorList(_ children: [Node], _ changed: String) {
+  guard let scroll = children.first(where: { $0.id == "_NS:101" }) else {
+    if children.contains(where: { $0.id == "chatrooms" }) {
+      report(.warn, "채팅 목록", "확인하지 못했습니다. 카카오톡에서 채팅 탭을 누르고 다시 실행해 주세요. 채팅 탭인데도 이러면 \(changed)")
+    } else { report(.fail, "채팅 목록", "채팅 탭 버튼과 목록이 모두 없습니다. \(changed)") }
+    return
+  }
+  guard let table = kids(scroll.el).first(where: { role($0) == "AXTable" }) else {
+    report(.fail, "채팅 목록", "목록 표가 없습니다. \(changed)"); return
+  }
+  let rows = attr(table, "AXRows") as? [AXUIElement] ?? []
+  guard !rows.isEmpty else { report(.warn, "채팅 목록", "방이 0개입니다. 채팅방이 있다면 \(changed)"); return }
+  report(.ok, "채팅 목록", "\(rows.count)개")
+
+  let sample = rows.prefix(10), rooms = sample.compactMap(room)
+  guard !rooms.isEmpty else { report(.fail, "방 이름", "위쪽 \(sample.count)행에서 하나도 읽지 못했습니다. \(changed)"); return }
+  report(.ok, "방 이름", "위쪽 \(sample.count)행 중 \(rooms.count)개 읽음")
+  for (item, n) in [("마지막 시간", rooms.filter { !$0.time.isEmpty }.count), ("미리보기", rooms.filter { !$0.last.isEmpty }.count)] {
+    report(n > 0 ? .ok : .warn, item, "\(rooms.count)개 중 \(n)개 읽음" + (n > 0 ? "" : ". \(changed)"))
+  }
+  if children.contains(where: { $0.role == "AXStaticText" && $0.id == "_NS:148" }) { report(.ok, "안 읽은 메시지 총합", "찾음") }
+  else if rooms.contains(where: { $0.unread > 0 }) {
+    report(.warn, "안 읽은 메시지 총합", "찾지 못했습니다. 보스 키 화면의 새 메시지 알림이 안 될 수 있습니다. \(changed)")
+  } else { report(.skip, "안 읽은 메시지 총합", "위쪽 방에 안 읽은 메시지가 없어 확인하지 못했습니다.") }
+}
+
 // MARK: - main
 
 if demo { runDemo() }
+if doctor { runDoctor() }
 if let from = ProcessInfo.processInfo.environment["NUNCHI_UPDATED_FROM"], from != version {
   status = "v\(from) → v\(version)으로 업데이트했습니다. 바뀐 점: github.com/seo-minki/nunchi/releases"
 }

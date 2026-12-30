@@ -14,6 +14,7 @@ AI 코딩 에이전트가 이 저장소에서 작업할 때 참고할 내용입�
 ./build.sh     # swiftc -O -suppress-warnings main.swift -o nunchi
 ./nunchi
 ./install.sh   # 빌드 + $PREFIX/bin/nunchi 로 복사 (기본 /usr/local, --link 바로가기, --remove 삭제)
+./nunchi --doctor  # 권한과 카톡 화면 구조 점검 (읽기 전용, 이름·내용은 출력하지 않음)
 ./nunchi --demo    # 카톡 없이 가짜 데이터로 화면을 한 번 그리고 종료 (README 스크린샷용)
 ```
 
@@ -32,11 +33,12 @@ AI 코딩 에이전트가 이 저장소에서 작업할 때 참고할 내용입�
 | 채팅방 목록 | `room`, `rowName`, `focus`, `open` |
 | 채팅방 창 위치 | `placeRoomWindow`, `rememberPosition` (`~/.config/nunchi/window-position`) |
 | 메시지 | `chatRows`, `messages`, `merge` |
-| 전송·언급 | `type`, `send`, `pieces`, `typeMention` |
+| 전송·언급 | `type`, `send`, `countMine`(보내졌는지 대화에서 확인), `pieces`, `typeMention` |
 | 터미널 | raw 모드, 문자 폭(한글·이모지 2칸), `fit`, `wrap` |
 | 상태·새로고침 | `refreshOnce`, `poke`, `startObserver`(AXObserver), `scheduleRefresh` |
 | 동작 | `openRoom`, `search`, `submit`, `closeRoom` |
 | 그리기·입력 | `draw`, `handle`, `enter` |
+| 진단 | `report`, `runDoctor`, `doctorList` (`--doctor`) |
 
 **스레드 모델**
 - 카카오톡 AX 작업은 전부 직렬 큐 `ax` 하나에서 실행합니다.
@@ -46,7 +48,7 @@ AI 코딩 에이전트가 이 저장소에서 작업할 때 참고할 내용입�
 
 ## 카카오톡 화면 구조 (AX)
 
-카카오톡 내부 식별자(`_NS:숫자`)에 의존하므로, 카카오톡이 업데이트되면 가장 먼저 여기를 확인하세요.
+카카오톡 내부 식별자(`_NS:숫자`)에 의존하므로, 카카오톡이 업데이트되면 가장 먼저 `nunchi --doctor`를 실행하고 여기를 확인하세요. 새 식별자를 쓰게 되면 `runDoctor`에도 확인 항목을 넣으세요.
 
 **메인 창** (`AXIdentifier == "Main Window"`)
 - 친구·채팅·더보기 탭 버튼의 id는 각각 `friends`, `chatrooms`, `more`입니다. 채팅 목록은 **채팅 탭일 때만** 있는 `AXScrollArea` `_NS:101` 안에 있습니다. 다른 탭이면 `mainTable()`이 `chatrooms` 버튼을 AXPress로 눌러 채팅 탭으로 돌려놓습니다.
@@ -79,6 +81,7 @@ AI 코딩 에이전트가 이 저장소에서 작업할 때 참고할 내용입�
 
 **입력과 키 이벤트**
 - 입력창 `AXValue`를 직접 바꾸면 화면에만 보이고 카카오톡은 입력으로 인식하지 않습니다. 글자는 `CGEvent` 유니코드 키 이벤트를 `postToPid`로 보내야 합니다.
+- 입력창이 비지 않았다고 전송 실패로 단정하지 마세요. 카카오톡이 느리면 뒤늦게 보내집니다. 글이 그대로 남아 있으면 `notSent`, 알 수 없으면 `unknown`(확인 필요)으로 나누고, `unknown`은 자동으로도 Enter 한 번으로도 다시 보내지 않습니다.
 - 카카오톡이 비활성 상태일 때 `postToPid` 키 입력을 무시하는 경우가 있습니다. 이때 카카오톡을 활성화해서 해결하지 마세요. 화면이 깜빡여서 사용자가 거부했습니다. 실패 안내만 띄웁니다.
 - `postToPid`로 보낸 마우스 클릭과 Tab은 언급 목록에서 선택되지 않습니다. 목록이 떠 있을 때 Enter는 전송이 아니라 **선택**입니다.
 
